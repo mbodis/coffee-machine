@@ -2,3 +2,6 @@ upload.sh
 .idea
 __pycache__/
 .env
+.venv/
+.venv-miio/
+.venv-mcp/

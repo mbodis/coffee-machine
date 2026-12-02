@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 from flask import Flask, request, abort
+from werkzeug.exceptions import BadGateway, GatewayTimeout, ServiceUnavailable
 import coffee_machine
 import RPi.GPIO as GPIO
 import threading
 from time import sleep
 import requests
+import json
 import os
+import re
+import subprocess
 from pathlib import Path
 
 
@@ -23,6 +27,7 @@ def load_env_file():
 
 load_env_file()
 VACUUM_TOKEN = os.environ.get('VACUUM_TOKEN')
+VACUUM_COMMAND_TIMEOUT_SECONDS = 60
 
 GPIO.setmode(GPIO.BCM)
 
@@ -31,11 +36,53 @@ app = Flask(__name__)
 
 def clean_vacuum_segment(segment):
     if not VACUUM_TOKEN:
-        raise RuntimeError('VACUUM_TOKEN must be set in rpi-coffee/.env')
-    os.system(
-        f"miiocli roborockvacuum --ip 192.168.0.85 --token {VACUUM_TOKEN} "
-        f"raw_command app_segment_clean '[{{\"segments\":[{segment}]}}]'"
-    )
+        app.logger.error('Cannot clean Roborock segment %s: VACUUM_TOKEN is missing', segment)
+        raise ServiceUnavailable('Roborock token is not configured.')
+
+    miiocli = Path(__file__).with_name('.venv-miio') / 'bin' / 'miiocli'
+    command = [
+        miiocli,
+        'roborockvacuum',
+        '--ip', '192.168.0.85',
+        '--token', VACUUM_TOKEN,
+        'raw_command', 'app_segment_clean',
+        json.dumps([{'segments': [segment]}]),
+    ]
+    try:
+        subprocess.run(
+            command,
+            check=True,
+            timeout=VACUUM_COMMAND_TIMEOUT_SECONDS,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors='replace',
+        )
+    except subprocess.CalledProcessError as exc:
+        # Omit command echoes and redact the token before truncating stderr.
+        diagnostic_lines = (
+            line for line in (exc.stderr or '').splitlines()
+            if '--token' not in line and 'app_segment_clean' not in line
+        )
+        redacted = re.sub(
+            re.escape(VACUUM_TOKEN), '[redacted]', ' '.join(diagnostic_lines),
+            flags=re.IGNORECASE,
+        )
+        excerpt = ''.join(char if char.isprintable() else ' ' for char in redacted[-500:]).strip()
+        app.logger.error(
+            'miiocli failed for Roborock segment %s (exit %s), stderr: %s',
+            segment, exc.returncode, excerpt or '[empty or omitted]',
+        )
+        raise BadGateway('Roborock command failed.') from None
+    except subprocess.TimeoutExpired:
+        app.logger.error(
+            'miiocli timed out for Roborock segment %s after %s seconds',
+            segment, VACUUM_COMMAND_TIMEOUT_SECONDS,
+        )
+        raise GatewayTimeout('Roborock command timed out.') from None
+    except OSError as exc:
+        app.logger.error('Could not start miiocli for Roborock segment %s (errno %s)', segment, exc.errno)
+        raise ServiceUnavailable('Roborock command is unavailable.') from None
 
 @app.route('/coffee', methods=["GET"])
 def on_coffee():
